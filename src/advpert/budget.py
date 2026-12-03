@@ -28,7 +28,7 @@ _SAMPLE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 def _fold_subject(value):
     if not isinstance(value, str):
         raise ValueError("invalid subject")
-    text = value.strip()
+    text = value.strip().lower()
     if not 3 <= len(text) <= 32 or any(ch not in _SUBJECT_CHARS for ch in text):
         raise ValueError("invalid subject")
     if not text[0].isalpha():
@@ -50,7 +50,7 @@ def _fold_tier(value):
         raise ValueError("invalid tier")
     text = value.strip().lower()
     if text not in TIERS:
-        text = "std"
+        raise ValueError("invalid tier")
     return text
 
 
@@ -113,6 +113,9 @@ def parse_request(raw):
         if field not in _REQUEST_PARAMS:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     if "delta" not in seen:
         raise ValueError("invalid request")
@@ -142,7 +145,7 @@ def _check_request(record):
 def linf(delta):
     """Return the largest absolute component of a delta."""
     vector = _as_vector(delta)
-    return sum(abs(value) for value in vector)
+    return max(abs(value) for value in vector)
 
 
 def clip_delta(delta, allowance):
@@ -155,7 +158,8 @@ def clip_delta(delta, allowance):
     peak = max(abs(value) for value in vector)
     if peak <= allowance:
         return tuple(vector)
-    return tuple(round(min(allowance, max(-allowance, value)), PLACES) for value in vector)
+    scale = allowance / peak
+    return tuple(round(value * scale, PLACES) for value in vector)
 
 
 def apply_delta(base, delta, low=LOW, high=HIGH):
@@ -175,7 +179,7 @@ def apply_delta(base, delta, low=LOW, high=HIGH):
     saturated = 0
     for start, step in zip(base_vector, vector):
         moved = start + step
-        final = moved
+        final = min(high, max(low, moved))
         if final != moved:
             saturated += 1
         out.append(round(final, PLACES))
@@ -215,7 +219,7 @@ def _target_key(subject, sample):
 
 
 def _verdict(state, rec):
-    allowance = _remaining(state, rec["subject"])
+    allowance = min(TIERS[rec["tier"]], _remaining(state, rec["subject"]))
     key = _target_key(rec["subject"], rec["sample"])
     codes = []
     if key in state["targets"]:
@@ -226,7 +230,7 @@ def _verdict(state, rec):
     clipped = clip_delta(rec["delta"], allowance)
     if tuple(clipped) != tuple(rec["delta"]):
         codes.append("clipped")
-    return tuple(sorted(set(codes))), clipped, allowance, linf(rec["delta"])
+    return tuple(sorted(set(codes))), clipped, allowance, linf(clipped)
 
 
 def screen(state, request):
@@ -258,7 +262,7 @@ def submit(state, raws, base):
             parsed.append(_check_request(item))
         else:
             raise ValueError("invalid request")
-    snapshot = state
+    snapshot = _copy(state)
     seen = set()
     applied = []
     reports = []
@@ -310,6 +314,8 @@ def reset(state, subject):
     """Zero one subject's spend; repeating the call reports it as already done."""
     _check_state(state)
     key = _fold_subject(subject)
+    if round(float(state["spent"].get(key, 0.0)), PLACES) == 0.0:
+        return {"state": _copy(state), "changed": (), "codes": ("already-reset",)}
     new = _copy(state)
     new["spent"][key] = 0.0
     return {"state": new, "changed": (key,), "codes": ()}
